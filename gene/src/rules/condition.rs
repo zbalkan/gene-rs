@@ -73,6 +73,9 @@ pub enum ParseError {
 pub(crate) struct Operands {
     names: Vec<String>,
     matches: Vec<Match>,
+    // source expression of each operand, to name it in scan statistics
+    #[cfg(feature = "scan-stats")]
+    exprs: Vec<String>,
 }
 
 impl Operands {
@@ -84,13 +87,55 @@ impl Operands {
                 return Err(CompileError::InvalidOperand(name));
             }
             let m = Match::from_str(&s)?;
-            pairs.push((name, m));
+            pairs.push((name, m, s));
         }
         // cheapest first so that `of` conditions short-circuit early,
         // name as tie-breaker keeps evaluation order deterministic
         pairs.sort_unstable_by(|a, b| (a.1.cost(), &a.0).cmp(&(b.1.cost(), &b.0)));
-        let (names, matches) = pairs.into_iter().unzip();
-        Ok(Self { names, matches })
+        let mut names = Vec::with_capacity(pairs.len());
+        let mut matches = Vec::with_capacity(pairs.len());
+        #[cfg(feature = "scan-stats")]
+        let mut exprs = Vec::with_capacity(pairs.len());
+        for (name, m, _s) in pairs {
+            names.push(name);
+            matches.push(m);
+            #[cfg(feature = "scan-stats")]
+            exprs.push(_s);
+        }
+        Ok(Self {
+            names,
+            matches,
+            #[cfg(feature = "scan-stats")]
+            exprs,
+        })
+    }
+
+    /// Name and source expression of the operand at `i`.
+    #[cfg(feature = "scan-stats")]
+    pub(crate) fn describe(&self, i: usize) -> (String, String) {
+        (
+            self.names.get(i).cloned().unwrap_or_default(),
+            self.exprs.get(i).cloned().unwrap_or_default(),
+        )
+    }
+
+    /// Evaluates the operand at `i`.
+    #[inline]
+    fn eval_at<E>(
+        &self,
+        i: usize,
+        event: &E,
+        ctx: Option<&mut ScanContext<'_, E>>,
+    ) -> Result<bool, matcher::Error>
+    where
+        E: for<'e> Event<'e>,
+    {
+        #[cfg(feature = "scan-stats")]
+        let start = crate::stats::op_enter(i);
+        let res = self.matches[i].match_event(event, ctx);
+        #[cfg(feature = "scan-stats")]
+        crate::stats::op_exit(start, &res);
+        res
     }
 
     #[inline]
@@ -118,7 +163,7 @@ impl Operands {
     {
         let mut c = 0;
         for &i in idx {
-            if self.matches[i].match_event(event, ctx.as_deref_mut())? == expected {
+            if self.eval_at(i, event, ctx.as_deref_mut())? == expected {
                 c += 1;
                 if c >= limit {
                     break;
@@ -158,7 +203,7 @@ impl Expr {
             Expr::AnyOf(idx) => Ok(operands.count(idx, event, ctx, true, 1)? == 1),
             Expr::NoneOf(idx) => Ok(operands.count(idx, event, ctx, true, 1)? == 0),
             Expr::NOf(n, idx) => Ok(operands.count(idx, event, ctx, true, *n)? >= *n),
-            Expr::Variable(i) => operands.matches[*i].match_event(event, ctx),
+            Expr::Variable(i) => operands.eval_at(*i, event, ctx),
             Expr::BinOp { lhs, op, rhs } => match op {
                 Op::And => Ok(lhs.compute_for_event(event, operands, ctx.as_deref_mut())?
                     && rhs.compute_for_event(event, operands, ctx)?),

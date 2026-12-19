@@ -177,3 +177,6 @@ mod compiler;
 pub use compiler::{Compiler, Error as CompilerError, MAX_DEPENDENCY_DEPTH};
 
 mod map;
+
+#[cfg(feature = "scan-stats")]
+pub mod stats;

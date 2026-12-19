@@ -32,6 +32,10 @@ serde_yaml = { version = "0.9.27" }
 thiserror = "1.0.50"
 uuid = { version = "1", optional = true }
 
+[features]
+# fork-only: per-rule and per-operand scan counters, see src/stats.rs
+scan-stats = []
+
 [dev-dependencies]
 criterion = "0.5.1"
 libflate = "2.0.0"

@@ -601,7 +601,12 @@ where
 
         // not a dependency -> evaluate rule
         let Some(d) = r.dep_state_idx else {
-            return r.match_event(self.event, Some(self));
+            #[cfg(feature = "scan-stats")]
+            let start = crate::stats::rule_enter(idx);
+            let res = r.match_event(self.event, Some(self));
+            #[cfg(feature = "scan-stats")]
+            crate::stats::rule_exit(idx, start, &res);
+            return res;
         };
 
         if self.dep_states.is_empty() {
@@ -610,17 +615,31 @@ where
 
         // check if rule was already evaluated
         match &self.dep_states[d] {
-            Some(DepState::Match(ok)) => return Ok(*ok),
-            Some(DepState::Error(e)) => return Err(e.clone()),
+            Some(DepState::Match(ok)) => {
+                #[cfg(feature = "scan-stats")]
+                crate::stats::rule_memo_hit(idx);
+                return Ok(*ok);
+            }
+            Some(DepState::Error(e)) => {
+                #[cfg(feature = "scan-stats")]
+                crate::stats::rule_memo_hit(idx);
+                return Err(e.clone());
+            }
             None => {}
         }
 
         if !r.can_match_on(self.event.source(), self.event.id()) {
+            #[cfg(feature = "scan-stats")]
+            crate::stats::rule_match_on_skip(idx);
             self.dep_states[d] = Some(DepState::Match(false));
             return Ok(false);
         }
 
+        #[cfg(feature = "scan-stats")]
+        let start = crate::stats::rule_enter(idx);
         let res = r.match_event(self.event, Some(self));
+        #[cfg(feature = "scan-stats")]
+        crate::stats::rule_exit(idx, start, &res);
         self.dep_states[d] = Some(match &res {
             Ok(ok) => DepState::Match(*ok),
             Err(e) => DepState::Error(e.clone()),
@@ -746,6 +765,9 @@ impl Engine {
     where
         E: for<'e> Event<'e>,
     {
+        #[cfg(feature = "scan-stats")]
+        let scan_start = std::time::Instant::now();
+
         let mut sr = ScanResult::default_exclude();
 
         let src = event.source();
@@ -769,6 +791,8 @@ impl Engine {
         // exclude to impact detection include and vice versa
         for it in [cached_rules.filters.iter(), cached_rules.detections.iter()] {
             for &i in it {
+                #[cfg(feature = "scan-stats")]
+                crate::stats::rule_visit(i);
                 let r = &self.rules[i];
                 // NB: a rule may also be a dependency, so it goes through the
                 // memoizing scan context; can_match_on was already checked by cache_rules
@@ -789,6 +813,9 @@ impl Engine {
                 }
             }
         }
+
+        #[cfg(feature = "scan-stats")]
+        crate::stats::scan_done(&src, id, scan_start);
 
         if let Some(err) = first_err {
             return Err((sr, err).into());

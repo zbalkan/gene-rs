@@ -520,7 +520,41 @@ impl DirectMatch {
     where
         E: for<'e> Event<'e>,
     {
-        if let Some(fvalue) = event.get_from_path(&self.field_path) {
+        #[cfg(feature = "scan-stats")]
+        let lookup_start = std::time::Instant::now();
+        let opt_fvalue = event.get_from_path(&self.field_path);
+        #[cfg(feature = "scan-stats")]
+        crate::stats::field_lookup(
+            lookup_start,
+            match &opt_fvalue {
+                Some(FieldValue::Vector(v)) => Some(v.len()),
+                _ => None,
+            },
+        );
+        if let Some(fvalue) = opt_fvalue {
+            #[cfg(feature = "scan-stats")]
+            {
+                let match_start = std::time::Instant::now();
+                let res = self.match_value(&fvalue);
+                // read before counting, as counting matches elements again
+                let match_time = match_start.elapsed();
+                let tested = match (&fvalue, &res) {
+                    // match_value stops at the first matching element
+                    (FieldValue::Vector(v), Ok(true)) => v
+                        .iter()
+                        .position(|e| matches!(self.match_value(e), Ok(true)))
+                        .map_or(v.len(), |p| p + 1),
+                    (FieldValue::Vector(v), _) => v.len(),
+                    _ => 1,
+                } as u64;
+                crate::stats::value_match(match_time, tested);
+                return res.map_err(|_| Error::IncompatibleTypes {
+                    path: self.field_path.to_string_lossy().into(),
+                    expect: self.value.type_str(),
+                    got: fvalue.type_str(),
+                });
+            }
+            #[cfg(not(feature = "scan-stats"))]
             return self
                 .match_value(&fvalue)
                 .map_err(|_| Error::IncompatibleTypes {
