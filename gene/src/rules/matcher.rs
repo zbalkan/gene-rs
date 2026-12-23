@@ -258,9 +258,61 @@ impl Match {
         E: for<'e> Event<'e>,
     {
         match self {
-            Self::Direct(m) => m.match_event(event),
+            Self::Direct(m) => match (m.set_slot, ctx) {
+                (Some(slot), Some(ctx)) => ctx.match_in_set(slot, m),
+                _ => m.match_event(event),
+            },
             Self::Indirect(m) => m.match_event(event),
             Self::Rule(m) => m.match_event(ctx),
+        }
+    }
+}
+
+/// Outcome of a field-wide regex set for one operand, computed once per scan
+/// for every operand of the field, see [ScanContext::match_in_set].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum SetOutcome {
+    Match(bool),
+    /// the value, or an element of the list tested before any match, is not a string
+    NotString,
+}
+
+impl DirectMatch {
+    /// Field path and regex source of a `~=` or `imatches` operand, the
+    /// latter with its case-insensitive flag, for the engine's regex sets.
+    pub(crate) fn regex_source(&self) -> Option<(&XPath, String)> {
+        match (&self.op, &self.value) {
+            (Op::Rex, MatchValue::Regex(r)) => Some((&self.field_path, r.as_str().to_owned())),
+            (Op::IRex, MatchValue::Regex(r)) => {
+                Some((&self.field_path, format!("(?i){}", r.as_str())))
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_slot_mut(&mut self) -> &mut Option<(usize, usize)> {
+        &mut self.set_slot
+    }
+
+    /// Converts a set outcome to the result match_event gives for the same
+    /// value: `got` is the type of the whole field value, `None` when the
+    /// field is missing.
+    #[inline]
+    pub(crate) fn result_of_set_outcome(
+        &self,
+        outcome: Option<(SetOutcome, &'static str)>,
+    ) -> Result<bool, Error> {
+        match outcome {
+            None => Err(Error::FieldNotFound(
+                self.field_path.to_string_lossy().into(),
+            )),
+            Some((SetOutcome::Match(b), _)) => Ok(b),
+            Some((SetOutcome::NotString, got)) => Err(Error::IncompatibleTypes {
+                path: self.field_path.to_string_lossy().into(),
+                expect: self.value.type_str(),
+                got,
+            }),
         }
     }
 }
@@ -372,6 +424,9 @@ pub(crate) struct DirectMatch {
     field_path: XPath,
     op: Op,
     value: MatchValue,
+    // (set, pattern) of this operand in the engine's per-field regex sets,
+    // set by the engine when the operand's field has a set
+    pub(crate) set_slot: Option<(usize, usize)>,
 }
 
 impl MatchValue {
@@ -498,6 +553,7 @@ impl FromStr for DirectMatch {
             field_path: field_path.unwrap(),
             op: op.unwrap(),
             value: value.unwrap(),
+            set_slot: None,
         };
 
         Ok(m)
