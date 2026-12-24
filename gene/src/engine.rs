@@ -6,11 +6,76 @@ use std::{
 use hashbrown::HashMap;
 use serde::{Deserialize, Serialize};
 
+use regex_automata::{
+    hybrid::dfa::{Cache, OverlappingState, DFA},
+    nfa::thompson,
+    Anchored, Input, MatchKind,
+};
+
 use crate::{
     compiler,
-    rules::{self, bound_severity, CompiledRule, Decision},
-    Compiler, Event, FieldNameIterator, FieldValue,
+    rules::{
+        self, bound_severity,
+        matcher::{DirectMatch, Match, SetOutcome},
+        CompiledRule, Decision,
+    },
+    Compiler, Event, FieldNameIterator, FieldValue, XPath,
 };
+
+/// Fields with at least this many end-anchored regex operands, over all
+/// rules, are matched with one automaton per scan instead of one regex per
+/// operand. Below it, single regexes with their literal prefilters are as
+/// fast or faster (measured on the DIGISQUAD patterns).
+const MIN_SET_PATTERNS: usize = 8;
+
+/// Upper bound of the lazy DFA cache of one field set. Real exec paths need
+/// about 250 KiB; lists of thousands of distinct near-miss elements need
+/// up to 6 MiB, and beyond the bound the DFA clears its cache and goes on,
+/// slower but still in linear time.
+const SET_CACHE_CAPACITY: usize = 8 << 20;
+
+/// The end-anchored regex operands of all rules on one field, matched
+/// together.
+///
+/// Each pattern can only match at the end of the value (it ends with `$`
+/// in every alternative), so one reverse search anchored at the end decides
+/// all of them at once and reads only the suffix the patterns can match:
+/// this is how the regex crate itself runs one such pattern. A forward
+/// multi-pattern search would read the whole value instead and is, on
+/// crafted long paths, several orders of magnitude slower.
+#[derive(Debug, Clone)]
+struct FieldSet {
+    path: XPath,
+    dfa: DFA,
+}
+
+/// Whether every match of `pattern` ends at the end of the haystack
+fn is_end_anchored(pattern: &str) -> bool {
+    regex_syntax::ParserBuilder::new()
+        .build()
+        .parse(pattern)
+        .map(|h| {
+            h.properties()
+                .look_set_suffix()
+                .contains(regex_syntax::hir::Look::End)
+        })
+        .unwrap_or(false)
+}
+
+fn build_reverse_dfa(patterns: &[String]) -> Option<DFA> {
+    DFA::builder()
+        .configure(
+            DFA::config()
+                .match_kind(MatchKind::All)
+                .cache_capacity(SET_CACHE_CAPACITY)
+                // patterns with \b build too; the search reports an error
+                // on non-ASCII input and the operands are evaluated one by one
+                .unicode_word_boundary(true),
+        )
+        .thompson(thompson::Config::new().reverse(true))
+        .build_many(patterns)
+        .ok()
+}
 
 use crate::FieldGetter;
 use gene_derive::FieldGetter;
@@ -564,6 +629,12 @@ pub struct Engine {
     // key: (source, event_id)
     // value: vector of rule indexes
     rules_cache: HashMap<(Cow<'static, str>, i64), RuleCacheEntry>,
+    // regex sets of fields with several regex operands, see build_sets
+    field_sets: Vec<FieldSet>,
+    // one lazy DFA cache per field set, kept across scans
+    set_caches: Vec<Cache>,
+    // false once rules changed since the sets were built
+    sets_built: bool,
 }
 
 enum DepState {
@@ -580,6 +651,96 @@ pub(crate) struct ScanContext<'a, E> {
     n_dep_states: usize,
     // indexed by CompiledRule::dep_state_idx, allocated on the first dependency lookup
     dep_states: Vec<Option<DepState>>,
+    // regex sets of the engine, and their outcome for this event, indexed
+    // like sets and allocated on the first set lookup
+    sets: &'a [FieldSet],
+    caches: &'a mut [Cache],
+    set_states: Vec<Option<SetState>>,
+}
+
+/// Outcome of a field set for one event
+enum SetState {
+    /// the field is missing
+    Missing,
+    /// the search failed: its operands are evaluated one by one
+    Unsupported,
+    /// the type of the field value and one outcome per pattern
+    Done(&'static str, Vec<SetOutcome>),
+}
+
+/// Matches `v` with `dfa` the way DirectMatch::match_value does with each
+/// pattern: list elements in order, depth first, a pattern stopping at its
+/// first matching element, `None` values matching nothing, and failing on
+/// any other non-string element reached before a match. `None` if a search
+/// fails.
+fn set_outcomes(dfa: &DFA, cache: &mut Cache, v: &FieldValue<'_>) -> Option<Vec<SetOutcome>> {
+    struct Walk<'d> {
+        dfa: &'d DFA,
+        cache: &'d mut Cache,
+        out: Vec<Option<SetOutcome>>,
+        undecided: usize,
+    }
+
+    impl Walk<'_> {
+        fn decide(&mut self, i: usize, o: SetOutcome) {
+            if self.out[i].is_none() {
+                self.out[i] = Some(o);
+                self.undecided -= 1;
+            }
+        }
+
+        // false if the search failed
+        fn walk(&mut self, v: &FieldValue<'_>) -> bool {
+            // decided patterns keep their outcome: the rest changes nothing
+            if self.undecided == 0 {
+                return true;
+            }
+            match v {
+                FieldValue::String(s) => {
+                    let input = Input::new(s.as_ref()).anchored(Anchored::Yes);
+                    let mut st = OverlappingState::start();
+                    loop {
+                        if self
+                            .dfa
+                            .try_search_overlapping_rev(self.cache, &input, &mut st)
+                            .is_err()
+                        {
+                            return false;
+                        }
+                        let Some(m) = st.get_match() else { break };
+                        self.decide(m.pattern().as_usize(), SetOutcome::Match(true));
+                        if self.undecided == 0 {
+                            break;
+                        }
+                    }
+                    true
+                }
+                FieldValue::Vector(items) => items.iter().all(|item| self.walk(item)),
+                // no value: matches nothing and decides nothing
+                FieldValue::None => true,
+                _ => {
+                    for i in 0..self.out.len() {
+                        self.decide(i, SetOutcome::NotString);
+                    }
+                    true
+                }
+            }
+        }
+    }
+
+    let n = dfa.pattern_len();
+    let mut w = Walk {
+        dfa,
+        cache,
+        out: vec![None; n],
+        undecided: n,
+    };
+    w.walk(v).then(|| {
+        w.out
+            .into_iter()
+            .map(|o| o.unwrap_or(SetOutcome::Match(false)))
+            .collect()
+    })
 }
 
 impl<'a, E> ScanContext<'a, E>
@@ -592,6 +753,47 @@ where
             event,
             n_dep_states,
             dep_states: Vec::new(),
+            sets: &[],
+            caches: &mut [],
+            set_states: Vec::new(),
+        }
+    }
+
+    fn with_sets(mut self, sets: &'a [FieldSet], caches: &'a mut [Cache]) -> Self {
+        debug_assert_eq!(sets.len(), caches.len());
+        self.sets = sets;
+        self.caches = caches;
+        self
+    }
+
+    /// Result of operand `m`, pattern `slot.1` of set `slot.0`; the set is
+    /// matched against the event on its first use in this scan.
+    pub(crate) fn match_in_set(
+        &mut self,
+        slot: (usize, usize),
+        m: &DirectMatch,
+    ) -> Result<bool, crate::rules::matcher::Error> {
+        let (si, pi) = slot;
+        let (Some(fs), Some(cache)) = (self.sets.get(si), self.caches.get_mut(si)) else {
+            debug_assert!(false, "unknown regex set {si}");
+            return m.match_event(self.event);
+        };
+        if self.set_states.is_empty() {
+            self.set_states.resize_with(self.sets.len(), || None);
+        }
+        let event = self.event;
+        let state =
+            self.set_states[si].get_or_insert_with(|| match event.get_from_path(&fs.path) {
+                None => SetState::Missing,
+                Some(v) => match set_outcomes(&fs.dfa, cache, &v) {
+                    Some(o) => SetState::Done(v.type_str(), o),
+                    None => SetState::Unsupported,
+                },
+            });
+        match state {
+            SetState::Missing => m.result_of_set_outcome(None),
+            SetState::Unsupported => m.match_event(event),
+            SetState::Done(got, o) => m.result_of_set_outcome(Some((o[pi], *got))),
         }
     }
 
@@ -674,6 +876,65 @@ impl Engine {
 
         // cache becomes outdated
         self.rules_cache.clear();
+        self.sets_built = false;
+    }
+
+    /// Groups the end-anchored regex operands of all rules by field, and gives
+    /// each field with at least MIN_SET_PATTERNS of them one reverse DFA. A
+    /// field whose DFA fails to build (size limits, unsupported syntax) keeps
+    /// one regex per operand, and so do all other operands.
+    fn build_sets(&mut self) {
+        let mut groups: Vec<(XPath, Vec<String>)> = vec![];
+        let mut index: HashMap<XPath, usize> = HashMap::new();
+        // (group, pattern) of each operand, in rule then operand order
+        let mut slots: Vec<Option<(usize, usize)>> = vec![];
+        for r in self.rules.iter_mut() {
+            for m in r.condition.operands_mut().matches_mut() {
+                let Match::Direct(d) = m else { continue };
+                *d.set_slot_mut() = None;
+                slots.push(
+                    d.regex_source()
+                        .filter(|(_, src)| is_end_anchored(src))
+                        .map(|(path, src)| {
+                            let g = *index.entry(path.clone()).or_insert_with(|| {
+                                groups.push((path.clone(), vec![]));
+                                groups.len() - 1
+                            });
+                            groups[g].1.push(src);
+                            (g, groups[g].1.len() - 1)
+                        }),
+                );
+            }
+        }
+
+        // group index -> set index
+        let mut set_of = vec![None; groups.len()];
+        self.field_sets.clear();
+        for (g, (path, patterns)) in groups.into_iter().enumerate() {
+            if patterns.len() < MIN_SET_PATTERNS {
+                continue;
+            }
+            if let Some(dfa) = build_reverse_dfa(&patterns) {
+                set_of[g] = Some(self.field_sets.len());
+                self.field_sets.push(FieldSet { path, dfa });
+            }
+        }
+        self.set_caches = self
+            .field_sets
+            .iter()
+            .map(|f| f.dfa.create_cache())
+            .collect();
+
+        let mut slots = slots.into_iter();
+        for r in self.rules.iter_mut() {
+            for m in r.condition.operands_mut().matches_mut() {
+                let Match::Direct(d) = m else { continue };
+                if let Some(Some((g, p))) = slots.next() {
+                    *d.set_slot_mut() = set_of[g].map(|s| (s, p));
+                }
+            }
+        }
+        self.sets_built = true;
     }
 
     /// Must only be called on a cache miss: always rebuilds and overwrites the entry.
@@ -746,6 +1007,21 @@ impl Engine {
     where
         E: for<'e> Event<'e>,
     {
+        if !self.sets_built {
+            self.build_sets();
+        }
+
+        // moved out for the scan, as cached_rules borrows self; restored
+        // below, and rebuilt if a panic lost them
+        let mut caches = std::mem::take(&mut self.set_caches);
+        if caches.len() != self.field_sets.len() {
+            caches = self
+                .field_sets
+                .iter()
+                .map(|f| f.dfa.create_cache())
+                .collect();
+        }
+
         let mut sr = ScanResult::default_exclude();
 
         let src = event.source();
@@ -761,7 +1037,8 @@ impl Engine {
             }
         };
 
-        let mut ctx = ScanContext::new(&self.rules, self.n_dep_states, event);
+        let mut ctx = ScanContext::new(&self.rules, self.n_dep_states, event)
+            .with_sets(&self.field_sets, &mut caches);
 
         let mut first_err = None;
 
@@ -789,6 +1066,9 @@ impl Engine {
                 }
             }
         }
+
+        drop(ctx);
+        self.set_caches = caches;
 
         if let Some(err) = first_err {
             return Err((sr, err).into());
@@ -2157,5 +2437,355 @@ condition: $a
             detections_and_error(&mut e, &ev),
             (vec!["zsh".to_string()], None)
         );
+    }
+
+    /// Event of arbitrary field values, for the regex set tests
+    struct AnyEvent {
+        fields: HashMap<&'static str, FieldValue<'static>>,
+    }
+
+    impl<'f> FieldGetter<'f> for AnyEvent {
+        fn get_from_iter(&'f self, _: FieldNameIterator<'_>) -> Option<FieldValue<'f>> {
+            unimplemented!()
+        }
+
+        fn get_from_path(&self, path: &crate::XPath) -> Option<FieldValue<'_>> {
+            self.fields.get(path.to_string_lossy().as_ref()).cloned()
+        }
+    }
+
+    impl<'e> Event<'e> for AnyEvent {
+        fn id(&self) -> i64 {
+            1
+        }
+
+        fn source(&self) -> std::borrow::Cow<'_, str> {
+            "test".into()
+        }
+    }
+
+    /// Small deterministic generator, so that failures reproduce
+    struct XorShift(u64);
+
+    impl XorShift {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    // operands of SET_RULES: .exe, .ancestors and .nowhere have at least
+    // MIN_SET_PATTERNS end-anchored regexes and get a set, .cmd does not
+    const SET_RULES: &str = r#"
+name: shell.dep
+type: dependency
+matches:
+    $exe: .exe ~= '/[^/]*/(sh|bash|dash)(-[a-zA-Z0-9._]+)?$'
+    $anc: .ancestors ~= '/[^/]*/(sh|bash|dash)(-[a-zA-Z0-9._]+)?$'
+    $exe_b: .exe ~= '\bbash$'
+    $anc_b: .ancestors ~= '\bbash$'
+    $exe_w: .exe ~= '(?u)\w+sh$'
+condition: any of them
+---
+name: tools.dep
+type: dependency
+matches:
+    $exe: .exe ~= '/(curl|wget)$'
+    $exe_i: .exe imatches '/PYTHON[0-9.]*$'
+    $exe_t: .exe ~= '^/tmp/.*$'
+    $exe_m: .exe ~= '^memfd:.*$'
+    $exe_x: .exe ~= '(?:/x$)|(?:^/y/.*$)'
+    $exe_u: .exe ~= '/très$'
+    $exe_n: .exe ~= '/bin/bash\n$'
+    $anc1: .ancestors ~= '/[^/]*/(curl|wget)$'
+    $anc2: .ancestors imatches '/PYTHON[0-9.]*$'
+    $anc3: .ancestors ~= '^/tmp/.*$'
+    $anc4: .ancestors ~= '\|memfd:[a-z]$'
+    $anc5: .ancestors ~= '(^|/)init$'
+    $anc6: .ancestors ~= '/très$'
+    $anc7: .ancestors ~= '/bin/sh$|/never'
+    $anc8: .ancestors ~= '^/tmp/'
+    $anc9: .ancestors ~= '^$'
+    $m1: .nowhere ~= 'a$'
+    $m2: .nowhere ~= 'b$'
+    $m3: .nowhere ~= 'c$'
+    $m4: .nowhere ~= 'd$'
+    $m5: .nowhere ~= 'e$'
+    $m6: .nowhere ~= 'f$'
+    $m7: .nowhere ~= 'g$'
+    $m8: .nowhere ~= 'h$'
+condition: any of them
+---
+name: shell
+matches:
+    $d: rule(shell.dep)
+condition: $d
+---
+name: tools
+matches:
+    $d: rule(tools.dep)
+    $cmd: .cmd ~= '(?i)base64\s+-d$'
+    $cmd2: .cmd ~= '\bnc\b.*-e'
+condition: any of them
+---
+name: all.anc
+matches:
+    $a: .ancestors ~= '.$'
+    $b: .ancestors ~= 'never-there$'
+condition: $a and not $b
+"#;
+
+    const PIECES: &[&str] = &[
+        "/usr/bin/bash",
+        "/bin/sh",
+        "/usr/bin/dash-5.1",
+        "/usr/bin/bashh",
+        "/usr/bin/curl",
+        "/usr/bin/wget",
+        "/usr/bin/python3.12",
+        "/usr/bin/Python3",
+        "/tmp/x",
+        "/x/tmp/y",
+        "memfd:a",
+        "|memfd:a",
+        "/sbin/init",
+        "?",
+        "(truncated)",
+        "",
+        "/",
+        "//bash",
+        "/usr/bin/bash-",
+        "/usr/bin/sh-x.y_z",
+        "/très/bash",
+        "/a/b/c/d/e/f/g/bash\n",
+        "base64 -d",
+        "BASE64   -d x",
+        "nc 1.2.3.4 -e /bin/sh",
+        "ncat -e",
+        "/never/x",
+        "/tmp/a/never-there",
+        "/x",
+        "/y/z",
+    ];
+
+    fn random_value(rng: &mut XorShift, depth: usize) -> FieldValue<'static> {
+        match rng.below(if depth > 2 { 6 } else { 9 }) {
+            0..=3 => FieldValue::String(PIECES[rng.below(PIECES.len())].to_string().into()),
+            4 => {
+                // a long path of random segments
+                let n = 1 + rng.below(64);
+                let p: String = (0..n)
+                    .map(|_| format!("/{}", PIECES[rng.below(PIECES.len())].trim_matches('/')))
+                    .collect();
+                FieldValue::String(p.into())
+            }
+            5 => FieldValue::Number((rng.below(100) as i64).into()),
+            6 => FieldValue::None,
+            _ => FieldValue::Vector(
+                (0..rng.below(12))
+                    .map(|_| random_value(rng, depth + 1))
+                    .collect(),
+            ),
+        }
+    }
+
+    fn random_event(rng: &mut XorShift) -> AnyEvent {
+        let mut fields = HashMap::new();
+        for f in [".exe", ".ancestors", ".cmd"] {
+            // some fields missing
+            if rng.below(8) != 0 {
+                fields.insert(f, random_value(rng, 0));
+            }
+        }
+        AnyEvent { fields }
+    }
+
+    /// Every operand answered from a set gives the result, error included,
+    /// that evaluating it alone gives.
+    fn assert_operands_equivalent(e: &mut Engine, ev: &AnyEvent) -> usize {
+        if !e.sets_built {
+            e.build_sets();
+        }
+        let mut ctx = ScanContext::new(&e.rules, e.n_dep_states, ev)
+            .with_sets(&e.field_sets, &mut e.set_caches);
+        let mut checked = 0;
+        for r in e.rules.iter() {
+            for m in r.condition.operands().matches() {
+                let Match::Direct(d) = m else { continue };
+                let Some(slot) = d.set_slot else { continue };
+                assert_eq!(
+                    ctx.match_in_set(slot, d),
+                    d.match_event(ev),
+                    "rule={} operand={d:?} event={:?}",
+                    r.name,
+                    ev.fields
+                );
+                checked += 1;
+            }
+        }
+        checked
+    }
+
+    /// Scan outcome with hash sets sorted, since their order is not stable
+    fn comparable(r: Result<ScanResult<'_>, Box<(ScanResult<'_>, rules::Error)>>) -> String {
+        fn sorted(s: &HashSet<Cow<'_, str>>) -> Vec<String> {
+            let mut v: Vec<_> = s.iter().map(|x| x.to_string()).collect();
+            v.sort();
+            v
+        }
+        fn res(r: &ScanResult<'_>) -> String {
+            let f = match &r.filter {
+                ScanDecision::Include(f) => {
+                    format!(
+                        "inc {:?} {:?} {:?}",
+                        sorted(&f.rules),
+                        sorted(&f.tags),
+                        sorted(&f.actions)
+                    )
+                }
+                ScanDecision::Exclude(x) => format!("exc {x:?}"),
+            };
+            let d = match &r.detection {
+                ScanDecision::Include(d) => format!(
+                    "inc {:?} {:?} {:?} {:?} {}",
+                    sorted(&d.rules),
+                    sorted(&d.tags),
+                    sorted(&d.attack),
+                    sorted(&d.actions),
+                    d.severity
+                ),
+                ScanDecision::Exclude(x) => format!("exc {x:?}"),
+            };
+            format!("{f} | {d}")
+        }
+        match r {
+            Ok(r) => format!("ok {}", res(&r)),
+            Err(b) => format!("err {} {:?}", res(&b.0), b.1),
+        }
+    }
+
+    fn set_engine() -> Engine {
+        let mut c = Compiler::new();
+        c.load_rules_from_str(SET_RULES).unwrap();
+        Engine::try_from(c).unwrap()
+    }
+
+    #[test]
+    fn test_field_sets_built() {
+        assert!(is_end_anchored("/(a|b)$"));
+        assert!(is_end_anchored("(?i)x$|y$"));
+        assert!(is_end_anchored("^$"));
+        assert!(!is_end_anchored("/bin/sh$|/never"));
+        assert!(!is_end_anchored("^/tmp/"));
+        assert!(!is_end_anchored("a(?m:$)"));
+        assert!(!is_end_anchored("a\\z|"));
+
+        let mut e = set_engine();
+        e.build_sets();
+        let mut paths: Vec<_> = e
+            .field_sets
+            .iter()
+            .map(|f| (f.path.to_string_lossy().to_string(), f.dfa.pattern_len()))
+            .collect();
+        paths.sort();
+        // .ancestors: 2 + 7 of tools.dep (not $anc7, $anc8) + 2 of all.anc;
+        // .exe: 3 + 7; .cmd has 1 end-anchored operand only
+        assert_eq!(
+            paths,
+            vec![
+                (".ancestors".into(), 11),
+                (".exe".into(), 10),
+                (".nowhere".into(), 8)
+            ]
+        );
+        assert_eq!(e.set_caches.len(), 3);
+    }
+
+    #[test]
+    fn test_field_sets_equivalent_operands() {
+        let mut e = set_engine();
+        let mut rng = XorShift(0x9e3779b97f4a7c15);
+        let mut checked = 0;
+        for _ in 0..20_000 {
+            checked += assert_operands_equivalent(&mut e, &random_event(&mut rng));
+        }
+        assert!(checked > 100_000);
+    }
+
+    #[test]
+    fn test_field_sets_equivalent_scans() {
+        let mut with = set_engine();
+        let mut without = set_engine();
+        // the same engine with every operand answered by its own regex
+        without.build_sets();
+        without.field_sets.clear();
+        without.set_caches.clear();
+        for r in without.rules.iter_mut() {
+            for m in r.condition.operands_mut().matches_mut() {
+                if let Match::Direct(d) = m {
+                    *d.set_slot_mut() = None;
+                }
+            }
+        }
+        let mut rng = XorShift(42);
+        for _ in 0..20_000 {
+            let ev = random_event(&mut rng);
+            assert_eq!(
+                comparable(with.scan(&ev)),
+                comparable(without.scan(&ev)),
+                "{:?}",
+                ev.fields
+            );
+        }
+    }
+
+    #[test]
+    fn test_field_sets_adversarial() {
+        let mut e = set_engine();
+        let long_seg = "a".repeat(1 << 16);
+        let bash_tail = format!("{}/bin/bash", "/x".repeat(1 << 15));
+        let cases: Vec<FieldValue<'static>> = vec![
+            // a huge string with near-misses everywhere
+            FieldValue::String("/bin/bas".repeat(10_000).into()),
+            FieldValue::String(long_seg.clone().into()),
+            FieldValue::String(bash_tail.clone().into()),
+            // many elements, the match at the very end
+            FieldValue::Vector(
+                (0..10_000)
+                    .map(|i| FieldValue::String(format!("/usr/bin/tool{i}").into()))
+                    .chain(std::iter::once(FieldValue::String("/bin/sh".into())))
+                    .collect(),
+            ),
+            // a non-string element after and before matches
+            FieldValue::Vector(vec![
+                "/bin/sh".into(),
+                FieldValue::Number(1.into()),
+                "/usr/bin/curl".into(),
+            ]),
+            FieldValue::Vector(vec![FieldValue::Number(1.into()), "/bin/sh".into()]),
+            // deeply nested lists
+            (0..64).fold(FieldValue::String("/bin/bash".into()), |v, _| {
+                FieldValue::Vector(vec![v])
+            }),
+            FieldValue::Vector(vec![]),
+            FieldValue::String("".into()),
+            FieldValue::String("/bin/sh\0/bin/bash\u{fffd}|memfd:".into()),
+            FieldValue::Bool(true),
+            FieldValue::Some,
+        ];
+        for v in cases {
+            for f in [".exe", ".ancestors", ".cmd"] {
+                let ev = AnyEvent {
+                    fields: [(f, v.clone())].into_iter().collect(),
+                };
+                assert_operands_equivalent(&mut e, &ev);
+            }
+        }
     }
 }

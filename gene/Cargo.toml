@@ -27,6 +27,9 @@ lazy_static = "1.4.0"
 pest = "2.7.15"
 pest_derive = "2.7.15"
 regex = "1.10.2"
+# already dependencies of regex, used directly for the per-field regex sets
+regex-automata = { version = "0.4.8", default-features = false, features = ["std", "syntax", "hybrid", "unicode"] }
+regex-syntax = { version = "0.8.5", default-features = false, features = ["std", "unicode"] }
 serde = { version = "1.0.192", features = ["derive"] }
 serde_yaml = { version = "0.9.27" }
 thiserror = "1.0.50"
