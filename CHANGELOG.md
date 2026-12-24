@@ -28,3 +28,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     true.
 - `is none` and `== none` on a field that has a value return `false` instead
   of an `IncompatibleTypes` error.
+- Faster regex operands: on a field tested by at least 8 `~=`/`imatches`
+  patterns that end with `$` (over all rules), those patterns are now
+  matched together by one reverse DFA per scan, instead of one regex per
+  operand and list element. Results and errors are unchanged. Each such
+  field keeps a DFA cache of at most 8 MiB. `regex-automata` and
+  `regex-syntax`, already dependencies of `regex`, are now direct
+  dependencies.
