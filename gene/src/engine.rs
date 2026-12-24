@@ -1981,4 +1981,181 @@ condition: $a
             err.1
         );
     }
+
+    /// Event with one field `.p` of any value, or none at all
+    struct ValueEvent(Option<FieldValue<'static>>);
+
+    impl<'f> FieldGetter<'f> for ValueEvent {
+        fn get_from_iter(&'f self, _: FieldNameIterator<'_>) -> Option<FieldValue<'f>> {
+            unimplemented!()
+        }
+
+        fn get_from_path(&self, path: &crate::XPath) -> Option<FieldValue<'_>> {
+            match path.to_string_lossy().as_ref() {
+                ".p" => self.0.clone(),
+                _ => None,
+            }
+        }
+    }
+
+    impl<'e> Event<'e> for ValueEvent {
+        fn id(&self) -> i64 {
+            1
+        }
+
+        fn source(&self) -> std::borrow::Cow<'_, str> {
+            "test".into()
+        }
+    }
+
+    // one rule per regex operand, so that detections show each operand's
+    // result; many end-anchored patterns on one field, and two that are not
+    const FIELD_REGEX_RULES: &str = r#"
+name: sh
+matches:
+    $a: .p ~= '/(sh|bash)$'
+condition: $a
+---
+name: curl
+matches:
+    $a: .p ~= '/curl$'
+condition: $a
+---
+name: python
+matches:
+    $a: .p imatches '/PYTHON[0-9.]*$'
+condition: $a
+---
+name: tmp
+matches:
+    $a: .p ~= '^/tmp/.*$'
+condition: $a
+---
+name: init
+matches:
+    $a: .p ~= '(^|/)init$'
+condition: $a
+---
+name: utf8
+matches:
+    $a: .p ~= '/très$'
+condition: $a
+---
+name: word
+matches:
+    $a: .p ~= '\bbash$'
+condition: $a
+---
+name: empty
+matches:
+    $a: .p ~= '^$'
+condition: $a
+---
+name: opt
+matches:
+    $a: .p ~= '^/opt/'
+condition: $a
+---
+name: alt
+matches:
+    $a: .p ~= '/sh$|/never'
+condition: $a
+"#;
+
+    /// Sorted detections, and the kind of the first error if any
+    fn detections_and_error(e: &mut Engine, ev: &ValueEvent) -> (Vec<String>, Option<String>) {
+        let (sr, err) = match e.scan(ev) {
+            Ok(sr) => (sr, None),
+            Err(b) => {
+                let (sr, err) = *b;
+                (sr, Some(err))
+            }
+        };
+        let mut d: Vec<String> = sr
+            .detection
+            .get_include()
+            .map(|d| d.rules.iter().map(|r| r.to_string()).collect())
+            .unwrap_or_default();
+        d.sort();
+        let err = err.map(|e| match e.kind {
+            rules::ErrorKind::Eval(rules::MatchError::IncompatibleTypes { got, .. }) => {
+                format!("IncompatibleTypes got {got}")
+            }
+            rules::ErrorKind::Eval(rules::MatchError::FieldNotFound(p)) => {
+                format!("FieldNotFound {p}")
+            }
+            k => format!("{k:?}"),
+        });
+        (d, err)
+    }
+
+    #[test]
+    fn test_regex_operands_on_one_field() {
+        use FieldValue::{Number, Vector};
+        let s = |x: &str| FieldValue::String(x.to_string().into());
+        let long = format!("{}/bin/bash", "/x".repeat(40_000));
+        let deep = (0..64).fold(s("/usr/bin/curl"), |v, _| Vector(vec![v]));
+        let many: Vec<_> = (0..10_000)
+            .map(|i| s(&format!("/usr/bin/tool{i}")))
+            .chain([s("/sbin/init")])
+            .collect();
+
+        let incompatible = Some("IncompatibleTypes got vector");
+        #[rustfmt::skip]
+        let cases: Vec<(Option<FieldValue<'static>>, &[&str], Option<&str>)> = vec![
+            (Some(s("/usr/bin/bash")), &["sh", "word"], None),
+            (Some(s("/usr/bin/bashh")), &[], None),
+            (Some(s("/usr/bin/Python3.12")), &["python"], None),
+            (Some(s("/tmp/x/sh")), &["alt", "sh", "tmp"], None),
+            (Some(s("/x/très")), &["utf8"], None),
+            // \b on a non-ASCII haystack
+            (Some(s("/très/bash")), &["sh", "word"], None),
+            (Some(s("")), &["empty"], None),
+            (Some(s("/never/x")), &["alt"], None),
+            (Some(s("/opt/bin/curl")), &["curl", "opt"], None),
+            (Some(s(&long)), &["sh", "word"], None),
+            // list elements in order, each operand stops at its first match
+            (Some(Vector(vec![s("/sbin/init"), s("/usr/bin/curl")])), &["curl", "init"], None),
+            (Some(Vector(vec![])), &[], None),
+            (Some(Vector(vec![s("/a"), Vector(vec![Vector(vec![s("/tmp/z")])])])), &["tmp"], None),
+            (Some(deep), &["curl"], None),
+            (Some(Vector(many)), &["init"], None),
+            // a non-string element fails the operands that reach it undecided
+            (Some(Vector(vec![s("/bin/sh"), Number(1.into())])), &["alt", "sh"], incompatible),
+            (Some(Vector(vec![Number(1.into()), s("/bin/sh")])), &[], incompatible),
+            (Some(Vector(vec![s("/opt/x"), Number(1.into()), s("/bin/sh")])), &["opt"], incompatible),
+            // a None element or value is no value: it matches nothing
+            (Some(Vector(vec![FieldValue::None, s("/usr/bin/python3")])), &["python"], None),
+            (Some(FieldValue::None), &[], None),
+            (Some(Number(1.into())), &[], Some("IncompatibleTypes got number")),
+            (None, &[], Some("FieldNotFound .p")),
+        ];
+
+        let mut e = engine(FIELD_REGEX_RULES);
+        for (v, want, want_err) in cases {
+            let ev = ValueEvent(v);
+            let (got, err) = detections_and_error(&mut e, &ev);
+            assert_eq!(got, want, "detections on {:?}", ev.0);
+            assert_eq!(err.as_deref(), want_err, "error on {:?}", ev.0);
+        }
+    }
+
+    #[test]
+    fn test_regex_operands_after_insert() {
+        let mut e = engine(FIELD_REGEX_RULES);
+        let ev = ValueEvent(Some("/usr/bin/zsh".into()));
+        assert_eq!(detections_and_error(&mut e, &ev), (vec![], None));
+
+        let mut c = Compiler::new();
+        c.load_rules_from_str("name: zsh\nmatches:\n    $a: .p ~= '/zsh$'\ncondition: $a\n")
+            .unwrap();
+        c.compile().unwrap();
+        for r in c.compiled {
+            e.insert_compiled(r);
+        }
+        assert_eq!(
+            detections_and_error(&mut e, &ev),
+            (vec!["zsh".to_string()], None)
+        );
+    }
 }
